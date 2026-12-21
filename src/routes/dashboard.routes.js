@@ -231,6 +231,8 @@ router.get("/", requireAuth, async (req, res, next) => {
     };
 
     if (user.role === "admin") {
+      const txStatus = String(req.query.status || "").trim();
+      const txMatch = txStatus && txStatus !== "All" ? { status: txStatus } : {};
       const [mgrRows, txRows, custRows, couponRows, storeRows] = await Promise.all([
         User.aggregate([
           { $match: { role: "manager" } },
@@ -293,6 +295,7 @@ router.get("/", requireAuth, async (req, res, next) => {
           },
         ]),
         Transaction.aggregate([
+          { $match: txMatch },
           { $sort: { createdAt: -1, id: -1 } },
           {
             $lookup: {
