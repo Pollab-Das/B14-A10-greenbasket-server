@@ -1,4 +1,5 @@
 ﻿import crypto from "crypto";
+import mongoose from "mongoose";
 import { Router } from "express";
 import {
   Order,
@@ -16,6 +17,7 @@ import { fetchWithTimeout } from "../utils/http.js";
 
 const router = Router();
 const paymentLimiter = rateLimit({ windowMs: 60_000, max: 20, key: "payment" });
+const STRIPE_STATUSES = new Set(["Pending", "Confirmed", "Processing", "Ready for Delivery", "Out for Delivery", "Delivered", "Cancelled"]);
 
 async function validateCoupon(code, subtotal) {
   if (!code) return { discount: 0, coupon: null };
@@ -54,12 +56,14 @@ async function finalisePaymentGroup(group) {
   if (rows[0]) await CartItem.deleteMany({ userId: rows[0].userId });
 }
 
-function verifyStripeSignature(rawBody, signatureHeader, secret) {
+function verifyStripeSignature(rawBody, signatureHeader, secret, toleranceSec = 300) {
   if (!signatureHeader || !secret) return false;
   const parts = Object.fromEntries(
     signatureHeader.split(",").map((kv) => kv.split("="))
   );
   if (!parts.t || !parts.v1) return false;
+  const ts = Number(parts.t);
+  if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > toleranceSec) return false;
   const signed = `${parts.t}.${rawBody}`;
   const expected = crypto
     .createHmac("sha256", secret)
@@ -79,14 +83,23 @@ router.post("/webhook/stripe", async (req, res, next) => {
   try {
     const sig = req.headers["stripe-signature"];
     if (!verifyStripeSignature(req.rawBody || "", sig, env.stripeWebhookSecret)) {
+      console.warn("[Stripe webhook] invalid signature");
       return res.status(400).json({ error: "Invalid Stripe webhook signature." });
     }
     const event = JSON.parse(req.rawBody || "{}");
+    const eventId = String(event.id || "");
+    if (eventId) {
+      const seen = await mongoose.connection.db.collection("stripe_events").findOne({ eventId });
+      if (seen) return res.json({ received: true, duplicate: true });
+    }
     const session = event.data?.object;
     const group = session?.metadata?.paymentGroup;
-    if (group && event.type === "checkout.session.completed") {
+    const paidTypes = new Set(["checkout.session.completed", "checkout.session.async_payment_succeeded"]);
+    const failedTypes = new Set(["checkout.session.async_payment_failed"]);
+
+    if (group && (paidTypes.has(event.type) || failedTypes.has(event.type))) {
       const existing = await Order.findOne({ paymentGroup: group }).lean();
-      if (existing && existing.paymentStatus !== "Paid") {
+      if (paidTypes.has(event.type) && existing && existing.paymentStatus !== "Paid") {
         await Order.updateMany(
           { paymentGroup: group },
           { $set: { paymentStatus: "Paid", status: "Confirmed" } }
@@ -96,7 +109,19 @@ router.post("/webhook/stripe", async (req, res, next) => {
           { $set: { status: "Paid" } }
         );
         await finalisePaymentGroup(group);
+      } else if (failedTypes.has(event.type) && existing && existing.paymentStatus !== "Paid") {
+        await Order.updateMany(
+          { paymentGroup: group },
+          { $set: { paymentStatus: "Failed", status: "Cancelled" } }
+        );
+        await Transaction.updateMany(
+          { paymentGroup: group },
+          { $set: { status: "Failed" } }
+        );
       }
+      if (eventId) await mongoose.connection.db.collection("stripe_events").updateOne({ eventId }, { $setOnInsert: { eventId, type: event.type, group, createdAt: new Date() } }, { upsert: true });
+    } else {
+      console.warn("[Stripe webhook] unmatched event", { type: event.type, hasGroup: Boolean(group) });
     }
     return res.json({ received: true });
   } catch (err) {
@@ -216,7 +241,11 @@ router.post("/", paymentLimiter, async (req, res, next) => {
           error: "Managers can only update orders from their own store.",
         });
       }
-      o.status = String(b.status);
+      const nextStatus = String(b.status || "").trim();
+      if (!STRIPE_STATUSES.has(nextStatus)) {
+        return res.status(400).json({ error: "Invalid order status." });
+      }
+      o.status = nextStatus;
       if (o.status === "Delivered" && o.paymentMethod === "Cash on Delivery") {
         o.paymentStatus = "Paid";
         await Transaction.updateOne({ orderId: o.id }, { $set: { status: "Paid" } });
