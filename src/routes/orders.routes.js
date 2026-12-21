@@ -204,33 +204,49 @@ router.get("/success", requireAuth, paymentLimiter, async (req, res, next) => { 
 router.get("/fail", requireAuth, paymentLimiter, async (req, res, next) => { try { return await handlePaymentCallback(req, res, "fail"); } catch (e) { return next(e); } });
 router.get("/cancel", requireAuth, paymentLimiter, async (req, res, next) => { try { return await handlePaymentCallback(req, res, "cancel"); } catch (e) { return next(e); } });
 
+async function syncStripeSession({ group, sessionId, user, source }) {
+  if (!group && !sessionId) return { status: 400, body: { error: "group or session_id is required." } };
+  let paid = false;
+  let resolvedGroup = group;
+  if (sessionId) {
+    if (!env.stripeSecretKey) return { status: 503, body: { error: "Stripe is not configured on the server." } };
+    const sr = await fetchWithTimeout(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+      headers: { Authorization: `Bearer ${env.stripeSecretKey}` },
+    }, 10000);
+    const session = await sr.json();
+    if (!sr.ok) return { status: 502, body: { error: session.error?.message || "Could not verify Stripe session." } };
+    resolvedGroup = stripeGroupFromSession(session) || resolvedGroup;
+    if (group && resolvedGroup && group !== resolvedGroup) return { status: 400, body: { error: "Stripe session does not match this payment group." } };
+    paid = session.payment_status === "paid";
+    if (paid && resolvedGroup) await markStripePaid(resolvedGroup, source);
+  }
+  if (!resolvedGroup) return { status: 404, body: { error: "Payment group could not be resolved." } };
+  const orders = await Order.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
+  if (!orders.length) return { status: 404, body: { error: "We couldn't find that payment session." } };
+  if (orders[0].userId !== user.id && user.role !== "admin") {
+    return { status: 403, body: { error: "You do not have permission to verify this payment." } };
+  }
+  const tx = await Transaction.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
+  return { status: 200, body: { verified: paid || orders[0].paymentStatus === "Paid", orders, transactions: tx, total: orders.reduce((a, o) => a + o.total, 0) } };
+}
+
 router.get("/stripe-status", requireAuth, paymentLimiter, async (req, res, next) => {
   try {
     const group = String(req.query?.group || "").trim();
     const sessionId = String(req.query?.session_id || "").trim();
-    if (!group && !sessionId) return res.status(400).json({ error: "group or session_id is required." });
-    let paid = false;
-    let resolvedGroup = group;
-    if (sessionId) {
-      if (!env.stripeSecretKey) return res.status(503).json({ error: "Stripe is not configured on the server." });
-      const sr = await fetchWithTimeout(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
-        headers: { Authorization: `Bearer ${env.stripeSecretKey}` },
-      }, 10000);
-      const session = await sr.json();
-      if (!sr.ok) return res.status(502).json({ error: session.error?.message || "Could not verify Stripe session." });
-      resolvedGroup = stripeGroupFromSession(session) || resolvedGroup;
-      if (group && resolvedGroup && group !== resolvedGroup) return res.status(400).json({ error: "Stripe session does not match this payment group." });
-      paid = session.payment_status === "paid";
-      if (paid && resolvedGroup) await markStripePaid(resolvedGroup, "stripe-status");
-    }
-    if (!resolvedGroup) return res.status(404).json({ error: "Payment group could not be resolved." });
-    const orders = await Order.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
-    if (!orders.length) return res.status(404).json({ error: "We couldn't find that payment session." });
-    if (orders[0].userId !== req.user.id && req.user.role !== "admin") {
-      return res.status(403).json({ error: "You do not have permission to verify this payment." });
-    }
-    const tx = await Transaction.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
-    return res.json({ verified: paid || orders[0].paymentStatus === "Paid", orders, transactions: tx, total: orders.reduce((a, o) => a + o.total, 0) });
+    const out = await syncStripeSession({ group, sessionId, user: req.user, source: "stripe-status" });
+    return res.status(out.status).json(out.body);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post("/reconcile-stripe", requireAuth, paymentLimiter, async (req, res, next) => {
+  try {
+    const group = String(req.body?.group || req.query?.group || "").trim();
+    const sessionId = String(req.body?.session_id || req.query?.session_id || "").trim();
+    const out = await syncStripeSession({ group, sessionId, user: req.user, source: "reconcile-stripe" });
+    return res.status(out.status).json(out.body);
   } catch (err) {
     return next(err);
   }
@@ -454,7 +470,7 @@ router.post("/", paymentLimiter, async (req, res, next) => {
     if (method === "Stripe" && env.stripeSecretKey) {
       const form = new URLSearchParams({
         mode: "payment",
-        success_url: `${origin}/success?group=${group}`,
+        success_url: `${origin}/success?group=${group}&session_id={CHECKOUT_SESSION_ID}`,
         cancel_url: `${origin}/cancel?group=${group}`,
         "line_items[0][price_data][currency]": "bdt",
         "line_items[0][price_data][product_data][name]": "GreenBasket Grocery Order",
