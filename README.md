@@ -12,9 +12,14 @@
 
 **A role-aware grocery marketplace backend: store-isolated catalog, server-priced checkout, verified payments, and catalogue-grounded shopping assistance.**
 
-Developer **Pollab Das** · **B14-A10** · Express 5 · MongoDB · Node ≥ 20
+Developer **Pollab Das** � **B14-A10** � Express 5 � MongoDB � Node � 20
+
+**Live Server:** https://b14-a10-greenbasket-server.onrender.com  
+**Health:** https://b14-a10-greenbasket-server.onrender.com/api/health
 
 </div>
+
+> Payment status: **Stripe is active (webhook-verified). SSLCommerz is under construction/integration pending** (routes remain for sandbox flow). Forgot-password email reset delivery is not configured yet; the API returns a non-enumerating response.
 
 ---
 
@@ -38,6 +43,14 @@ Developer **Pollab Das** · **B14-A10** · Express 5 · MongoDB · Node ≥ 20
 ## Why this API
 
 GreenBasket is a Dhaka grocery marketplace with three kinds of people in one system: **customers** who shop, **store managers** who own a shelf and its orders, and an **admin** who governs the whole marketplace. This server is the single source of truth for that arrangement.
+
+## NPM Packages
+
+- `express` (5.x) - HTTP API framework
+- `mongoose` (8.x) - MongoDB ODM/models/aggregations
+- `jsonwebtoken` - JWT auth tokens
+- `dotenv` - environment config loading
+- `cors` - CORS allowlist middleware (native Node `fetch` used for Stripe/SSLCommerz/Google/Gemini/ImgBB calls)
 
 - **Money is never trusted from the client.** Unit prices, discounts, delivery, and totals are recomputed from MongoDB products at checkout. The browser only sends quantities and an address.
 - **Stores are hard boundaries.** A manager's queries are scoped by `storeId`; `canAccessStore()` rejects cross-store mutations even if a product id is guessed.
