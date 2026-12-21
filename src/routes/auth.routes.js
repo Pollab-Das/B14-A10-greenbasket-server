@@ -159,15 +159,12 @@ function googleAuthUrl(req) {
 
 async function handleForgot(req, res) {
   const email = String(req.body?.email || "").toLowerCase().trim();
-  const user = await User.findOne({ email }).lean();
-  if (!user) {
-    return res.status(404).json({
-      error: "We couldn't find an account with that email.",
-    });
-  }
+  if (!email.includes("@")) return res.status(400).json({ error: "Please provide a valid email address." });
+  await User.findOne({ email }, { _id: 1 }).lean();
+  // Non-enumerating response; password-reset email delivery is intentionally not configured yet.
   return res.json({
     ok: true,
-    message: `A password reset link is on its way to ${user.email}.`,
+    message: "If an account matches that email, password reset instructions will be available once reset delivery is configured.",
   });
 }
 
