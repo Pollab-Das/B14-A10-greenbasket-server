@@ -19,7 +19,7 @@ Developer **Pollab Das** � **B14-A10** � Express 5 � MongoDB � Node � 
 
 </div>
 
-> Payment status: **Stripe is active (webhook-verified). SSLCommerz is under construction/integration pending** (routes remain for sandbox flow). Forgot-password email reset delivery is not configured yet; the API returns a non-enumerating response.
+> Payment status: **Stripe is active (webhook-verified). SSLCommerz is under construction/integration pending** (routes remain for sandbox flow). Forgot-password email reset delivery is not configured yet; the API returns a non-enumerating response. For delayed Stripe webhooks, authenticated clients can call `GET /api/orders/stripe-status?group=...&session_id=...` to verify paid session status with Stripe and finalize idempotently.
 
 ---
 
