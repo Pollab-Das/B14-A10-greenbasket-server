@@ -79,8 +79,41 @@ function verifyStripeSignature(rawBody, signatureHeader, secret, toleranceSec = 
   }
 }
 
+function stripeGroupFromSession(session) {
+  return String(session?.metadata?.paymentGroup || session?.client_reference_id || session?.metadata?.orderId || "");
+}
+
+async function markStripePaid(group, source) {
+  const existing = await Order.findOne({ paymentGroup: group }).lean();
+  if (!existing) {
+    console.warn("[Stripe] no orders matched paymentGroup", { group, source });
+    return { matched: 0, modified: 0, finalized: false, reason: "not_found" };
+  }
+  if (existing.paymentStatus === "Paid") return { matched: 1, modified: 0, finalized: false, reason: "already_paid" };
+  const o = await Order.updateMany({ paymentGroup: group }, { $set: { paymentStatus: "Paid", status: "Confirmed" } });
+  const t = await Transaction.updateMany({ paymentGroup: group }, { $set: { status: "Paid" } });
+  console.info("[Stripe] payment finalized", { group, source, ordersMatched: o.matchedCount, ordersModified: o.modifiedCount, txMatched: t.matchedCount, txModified: t.modifiedCount });
+  if (!o.matchedCount || !t.matchedCount) console.warn("[Stripe] 0-matched DB update", { group, source, ordersMatched: o.matchedCount, txMatched: t.matchedCount });
+  await finalisePaymentGroup(group);
+  return { matched: o.matchedCount, modified: o.modifiedCount, finalized: true };
+}
+
+async function markStripeFailed(group, source) {
+  const existing = await Order.findOne({ paymentGroup: group }).lean();
+  if (!existing || existing.paymentStatus === "Paid") return { matched: existing ? 1 : 0, skipped: true };
+  const o = await Order.updateMany({ paymentGroup: group }, { $set: { paymentStatus: "Failed", status: "Cancelled" } });
+  const t = await Transaction.updateMany({ paymentGroup: group }, { $set: { status: "Failed" } });
+  console.info("[Stripe] payment marked failed", { group, source, ordersMatched: o.matchedCount, txMatched: t.matchedCount });
+  if (!o.matchedCount || !t.matchedCount) console.warn("[Stripe] 0-matched DB update", { group, source, ordersMatched: o.matchedCount, txMatched: t.matchedCount });
+  return { matched: o.matchedCount, modified: o.modifiedCount };
+}
+
 router.post("/webhook/stripe", async (req, res, next) => {
   try {
+    if (!env.stripeWebhookSecret) {
+      console.warn("[Stripe webhook] missing STRIPE_WEBHOOK_SECRET");
+      return res.status(400).json({ error: "Invalid Stripe webhook signature." });
+    }
     const sig = req.headers["stripe-signature"];
     if (!verifyStripeSignature(req.rawBody || "", sig, env.stripeWebhookSecret)) {
       console.warn("[Stripe webhook] invalid signature");
@@ -93,35 +126,16 @@ router.post("/webhook/stripe", async (req, res, next) => {
       if (seen) return res.json({ received: true, duplicate: true });
     }
     const session = event.data?.object;
-    const group = session?.metadata?.paymentGroup;
+    const group = stripeGroupFromSession(session);
     const paidTypes = new Set(["checkout.session.completed", "checkout.session.async_payment_succeeded"]);
     const failedTypes = new Set(["checkout.session.async_payment_failed"]);
 
     if (group && (paidTypes.has(event.type) || failedTypes.has(event.type))) {
-      const existing = await Order.findOne({ paymentGroup: group }).lean();
-      if (paidTypes.has(event.type) && existing && existing.paymentStatus !== "Paid") {
-        await Order.updateMany(
-          { paymentGroup: group },
-          { $set: { paymentStatus: "Paid", status: "Confirmed" } }
-        );
-        await Transaction.updateMany(
-          { paymentGroup: group },
-          { $set: { status: "Paid" } }
-        );
-        await finalisePaymentGroup(group);
-      } else if (failedTypes.has(event.type) && existing && existing.paymentStatus !== "Paid") {
-        await Order.updateMany(
-          { paymentGroup: group },
-          { $set: { paymentStatus: "Failed", status: "Cancelled" } }
-        );
-        await Transaction.updateMany(
-          { paymentGroup: group },
-          { $set: { status: "Failed" } }
-        );
-      }
+      if (paidTypes.has(event.type)) await markStripePaid(group, `webhook:${event.type}`);
+      else await markStripeFailed(group, `webhook:${event.type}`);
       if (eventId) await mongoose.connection.db.collection("stripe_events").updateOne({ eventId }, { $setOnInsert: { eventId, type: event.type, group, createdAt: new Date() } }, { upsert: true });
     } else {
-      console.warn("[Stripe webhook] unmatched event", { type: event.type, hasGroup: Boolean(group) });
+      console.warn("[Stripe webhook] unmatched event", { type: event.type, hasGroup: Boolean(group), eventId: eventId || undefined });
     }
     return res.json({ received: true });
   } catch (err) {
@@ -189,6 +203,38 @@ router.post("/cancel", requireAuth, paymentLimiter, async (req, res, next) => { 
 router.get("/success", requireAuth, paymentLimiter, async (req, res, next) => { try { return await handlePaymentCallback(req, res, "success"); } catch (e) { return next(e); } });
 router.get("/fail", requireAuth, paymentLimiter, async (req, res, next) => { try { return await handlePaymentCallback(req, res, "fail"); } catch (e) { return next(e); } });
 router.get("/cancel", requireAuth, paymentLimiter, async (req, res, next) => { try { return await handlePaymentCallback(req, res, "cancel"); } catch (e) { return next(e); } });
+
+router.get("/stripe-status", requireAuth, paymentLimiter, async (req, res, next) => {
+  try {
+    const group = String(req.query?.group || "").trim();
+    const sessionId = String(req.query?.session_id || "").trim();
+    if (!group && !sessionId) return res.status(400).json({ error: "group or session_id is required." });
+    let paid = false;
+    let resolvedGroup = group;
+    if (sessionId) {
+      if (!env.stripeSecretKey) return res.status(503).json({ error: "Stripe is not configured on the server." });
+      const sr = await fetchWithTimeout(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
+        headers: { Authorization: `Bearer ${env.stripeSecretKey}` },
+      }, 10000);
+      const session = await sr.json();
+      if (!sr.ok) return res.status(502).json({ error: session.error?.message || "Could not verify Stripe session." });
+      resolvedGroup = stripeGroupFromSession(session) || resolvedGroup;
+      if (group && resolvedGroup && group !== resolvedGroup) return res.status(400).json({ error: "Stripe session does not match this payment group." });
+      paid = session.payment_status === "paid";
+      if (paid && resolvedGroup) await markStripePaid(resolvedGroup, "stripe-status");
+    }
+    if (!resolvedGroup) return res.status(404).json({ error: "Payment group could not be resolved." });
+    const orders = await Order.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
+    if (!orders.length) return res.status(404).json({ error: "We couldn't find that payment session." });
+    if (orders[0].userId !== req.user.id && req.user.role !== "admin") {
+      return res.status(403).json({ error: "You do not have permission to verify this payment." });
+    }
+    const tx = await Transaction.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
+    return res.json({ verified: paid || orders[0].paymentStatus === "Paid", orders, transactions: tx, total: orders.reduce((a, o) => a + o.total, 0) });
+  } catch (err) {
+    return next(err);
+  }
+});
 
 router.post("/", paymentLimiter, async (req, res, next) => {
   try {
