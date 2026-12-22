@@ -59,6 +59,6 @@ export async function listProductsWithMeta(match = {}) {
         reviewCount: { $size: "$revs" },
       },
     },
-    { $sort: { createdAt: -1, id: -1 } },
+    { $sort: { createdAt: -1, _id: -1 } },
   ]);
 }
