@@ -48,6 +48,7 @@ export async function listProductsWithMeta(match = {}) {
         featured: 1,
         rating: 1,
         sold: 1,
+        createdAt: 1,
         storeName: "$store.name",
         storeArea: "$store.area",
         deliveryTime: "$store.deliveryTime",
@@ -58,6 +59,6 @@ export async function listProductsWithMeta(match = {}) {
         reviewCount: { $size: "$revs" },
       },
     },
-    { $sort: { featured: -1, sold: -1 } },
+    { $sort: { createdAt: -1, id: -1 } },
   ]);
 }

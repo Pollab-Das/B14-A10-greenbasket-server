@@ -91,8 +91,11 @@ router.get("/", async (req, res, next) => {
     if (q.inStock === "1") list = list.filter((p) => p.stock > 0);
     if (q.minRating) list = list.filter((p) => p.rating >= Number(q.minRating));
 
-    const sort = String(q.sort || "featured");
+    const sort = String(q.sort || "newest");
     const price = (p) => p.discountPrice ?? p.price;
+    const byNewest = (a, b) =>
+      new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime() ||
+      Number(b.id || 0) - Number(a.id || 0);
     if (sort === "price-asc") list.sort((a, b) => price(a) - price(b));
     if (sort === "price-desc") list.sort((a, b) => price(b) - price(a));
     if (sort === "discount") {
@@ -103,6 +106,9 @@ router.get("/", async (req, res, next) => {
     if (sort === "rating") list.sort((a, b) => b.rating - a.rating);
     if (sort === "popular") list.sort((a, b) => b.sold - a.sold);
     if (sort === "name") list.sort((a, b) => a.name.localeCompare(b.name));
+    if (sort === "newest" || sort === "featured" || !["price-asc", "price-desc", "discount", "rating", "popular", "name"].includes(sort)) {
+      list.sort(byNewest);
+    }
 
     const stores = await Store.aggregate([
       {
@@ -202,8 +208,17 @@ router.post("/", requireAuth, async (req, res, next) => {
       return res.json({ ok: true });
     }
 
-    if (req.user.role !== "manager" || !req.user.storeId) {
-      return res.status(403).json({ error: "Only a store manager can add products." });
+    if (req.user.role !== "manager" && req.user.role !== "store_manager") {
+      return res.status(403).json({
+        error: "Only a store manager can add products.",
+        code: "FORBIDDEN_ROLE",
+      });
+    }
+    if (!req.user.storeId) {
+      return res.status(403).json({
+        error: "Store manager account is missing store assignment.",
+        code: "STORE_NOT_ASSIGNED",
+      });
     }
     if (!b.name?.trim() || !Number(b.price)) {
       return res.status(400).json({ error: "Product name and price are required." });
@@ -238,6 +253,7 @@ async function handleUpdateProduct(req, res, id) {
   if (!canAccessStore(req.user, p.storeId)) {
     return res.status(403).json({
       error: "You can only manage products from your own store.",
+      code: "STORE_FORBIDDEN",
     });
   }
   p.name = b.name ?? p.name;
@@ -267,6 +283,7 @@ async function handleDeleteProduct(req, res, id) {
   if (!canAccessStore(req.user, p.storeId)) {
     return res.status(403).json({
       error: "You can only manage products from your own store.",
+      code: "STORE_FORBIDDEN",
     });
   }
   await Product.deleteOne({ id: Number(id) });

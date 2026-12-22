@@ -7,8 +7,20 @@ import { rateLimit } from "../middleware/rateLimit.middleware.js";
 import { fetchWithTimeout } from "../utils/http.js";
 
 const router = Router();
-const authLimiter = rateLimit({ windowMs: 15 * 60_000, max: 30, key: "auth" });
-router.use(authLimiter);
+const authReadLimiter = rateLimit({ windowMs: 60_000, max: 120, key: "auth-read" });
+const authWriteLimiter = rateLimit({ windowMs: 15 * 60_000, max: 30, key: "auth-write" });
+const authSensitiveLimiter = rateLimit({ windowMs: 15 * 60_000, max: 10, key: "auth-sensitive" });
+
+function limitByAction(req, res, next) {
+  if (req.method === "GET") return authReadLimiter(req, res, next);
+  const action = String(req.body?.action || "login").toLowerCase();
+  if (action === "login" || action === "register" || action === "forgot") {
+    return authSensitiveLimiter(req, res, next);
+  }
+  return authWriteLimiter(req, res, next);
+}
+
+router.use(limitByAction);
 
 async function handleRegister(req, res) {
   const b = req.body || {};
@@ -29,7 +41,8 @@ async function handleRegister(req, res) {
     });
   }
 
-  const role = b.role === "manager" ? "manager" : "customer";
+  // Public registration may only create customer or store-manager accounts (never admin).
+  const role = b.role === "manager" || b.role === "store_manager" ? "manager" : "customer";
   let storeId = null;
   if (role === "manager") {
     storeId = await nextId("stores");
@@ -203,11 +216,11 @@ router.post("/", (req, res, next) => {
   return handleLogin(req, res).catch(next);
 });
 
-// RESTful aliases
-router.post("/register", (req, res, next) => handleRegister(req, res).catch(next));
-router.post("/login", (req, res, next) => handleLogin(req, res).catch(next));
-router.post("/google/exchange", (req, res, next) => handleGoogleExchange(req, res).catch(next));
-router.post("/forgot", (req, res, next) => handleForgot(req, res).catch(next));
+// RESTful aliases (explicit limits for direct endpoints)
+router.post("/register", authSensitiveLimiter, (req, res, next) => handleRegister(req, res).catch(next));
+router.post("/login", authSensitiveLimiter, (req, res, next) => handleLogin(req, res).catch(next));
+router.post("/google/exchange", authSensitiveLimiter, (req, res, next) => handleGoogleExchange(req, res).catch(next));
+router.post("/forgot", authSensitiveLimiter, (req, res, next) => handleForgot(req, res).catch(next));
 router.patch("/profile", requireAuth, (req, res, next) =>
   handleProfile(req, res).catch(next)
 );
