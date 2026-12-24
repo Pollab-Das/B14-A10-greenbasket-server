@@ -18,6 +18,19 @@ import { fetchWithTimeout } from "../utils/http.js";
 const router = Router();
 const paymentLimiter = rateLimit({ windowMs: 60_000, max: 20, key: "payment" });
 const STRIPE_STATUSES = new Set(["Pending", "Confirmed", "Processing", "Ready for Delivery", "Out for Delivery", "Delivered", "Cancelled"]);
+const STATUS_ALIASES = new Map([
+  ["pending", "Pending"],
+  ["confirm", "Confirmed"],
+  ["confirmed", "Confirmed"],
+  ["processing", "Processing"],
+  ["ready for delivery", "Ready for Delivery"],
+  ["out for delivery", "Out for Delivery"],
+  ["delivered", "Delivered"],
+  ["cancel", "Cancelled"],
+  ["cancelled", "Cancelled"],
+]);
+const normalizeStatus = (v) => STATUS_ALIASES.get(String(v || "").trim().toLowerCase()) || "";
+let stripeEventsIndexPromise = null;
 
 async function validateCoupon(code, subtotal) {
   if (!code) return { discount: 0, coupon: null };
@@ -58,25 +71,30 @@ async function finalisePaymentGroup(group) {
 
 function verifyStripeSignature(rawBody, signatureHeader, secret, toleranceSec = 300) {
   if (!signatureHeader || !secret) return false;
-  const parts = Object.fromEntries(
-    signatureHeader.split(",").map((kv) => kv.split("="))
-  );
-  if (!parts.t || !parts.v1) return false;
-  const ts = Number(parts.t);
-  if (!Number.isFinite(ts) || Math.abs(Math.floor(Date.now() / 1000) - ts) > toleranceSec) return false;
-  const signed = `${parts.t}.${rawBody}`;
+  const parts = signatureHeader.split(",").map((kv) => {
+    const idx = kv.indexOf("=");
+    return idx > 0 ? [kv.slice(0, idx).trim(), kv.slice(idx + 1).trim()] : ["", ""];
+  });
+  const timestamps = parts.filter(([k]) => k === "t").map(([, v]) => Number(v));
+  const signatures = parts.filter(([k]) => k === "v1").map(([, v]) => v);
+  if (!timestamps.length || !signatures.length) return false;
+  const now = Math.floor(Date.now() / 1000);
+  const validTs = timestamps.find((ts) => Number.isFinite(ts) && Math.abs(now - ts) <= toleranceSec);
+  if (validTs === undefined) return false;
   const expected = crypto
     .createHmac("sha256", secret)
-    .update(signed, "utf8")
+    .update(`${validTs}.${rawBody}`, "utf8")
     .digest("hex");
-  try {
-    return crypto.timingSafeEqual(
-      Buffer.from(parts.v1, "hex"),
-      Buffer.from(expected, "hex")
-    );
-  } catch {
-    return false;
-  }
+  return signatures.some((sig) => {
+    try {
+      return crypto.timingSafeEqual(
+        Buffer.from(sig, "hex"),
+        Buffer.from(expected, "hex")
+      );
+    } catch {
+      return false;
+    }
+  });
 }
 
 function stripeGroupFromSession(session) {
@@ -84,27 +102,31 @@ function stripeGroupFromSession(session) {
 }
 
 async function markStripePaid(group, source) {
-  const existing = await Order.findOne({ paymentGroup: group }).lean();
-  if (!existing) {
+  const o = await Order.updateMany(
+    { paymentGroup: group, paymentStatus: { $ne: "Paid" } },
+    { $set: { paymentStatus: "Paid", status: "Confirmed" } }
+  );
+  if (!o.matchedCount) {
     console.warn("[Stripe] no orders matched paymentGroup", { group, source });
     return { matched: 0, modified: 0, finalized: false, reason: "not_found" };
   }
-  if (existing.paymentStatus === "Paid") return { matched: 1, modified: 0, finalized: false, reason: "already_paid" };
-  const o = await Order.updateMany({ paymentGroup: group }, { $set: { paymentStatus: "Paid", status: "Confirmed" } });
+  if (!o.modifiedCount) return { matched: o.matchedCount, modified: 0, finalized: false, reason: "already_paid" };
   const t = await Transaction.updateMany({ paymentGroup: group }, { $set: { status: "Paid" } });
   console.info("[Stripe] payment finalized", { group, source, ordersMatched: o.matchedCount, ordersModified: o.modifiedCount, txMatched: t.matchedCount, txModified: t.modifiedCount });
-  if (!o.matchedCount || !t.matchedCount) console.warn("[Stripe] 0-matched DB update", { group, source, ordersMatched: o.matchedCount, txMatched: t.matchedCount });
+  if (!t.matchedCount) console.warn("[Stripe] 0-matched DB update", { group, source, txMatched: t.matchedCount });
   await finalisePaymentGroup(group);
   return { matched: o.matchedCount, modified: o.modifiedCount, finalized: true };
 }
 
 async function markStripeFailed(group, source) {
-  const existing = await Order.findOne({ paymentGroup: group }).lean();
-  if (!existing || existing.paymentStatus === "Paid") return { matched: existing ? 1 : 0, skipped: true };
-  const o = await Order.updateMany({ paymentGroup: group }, { $set: { paymentStatus: "Failed", status: "Cancelled" } });
+  const o = await Order.updateMany(
+    { paymentGroup: group, paymentStatus: { $ne: "Paid" } },
+    { $set: { paymentStatus: "Failed", status: "Cancelled" } }
+  );
+  if (!o.matchedCount || !o.modifiedCount) return { matched: o.matchedCount, skipped: true };
   const t = await Transaction.updateMany({ paymentGroup: group }, { $set: { status: "Failed" } });
   console.info("[Stripe] payment marked failed", { group, source, ordersMatched: o.matchedCount, txMatched: t.matchedCount });
-  if (!o.matchedCount || !t.matchedCount) console.warn("[Stripe] 0-matched DB update", { group, source, ordersMatched: o.matchedCount, txMatched: t.matchedCount });
+  if (!t.matchedCount) console.warn("[Stripe] 0-matched DB update", { group, source, txMatched: t.matchedCount });
   return { matched: o.matchedCount, modified: o.modifiedCount };
 }
 
@@ -121,19 +143,31 @@ router.post("/webhook/stripe", async (req, res, next) => {
     }
     const event = JSON.parse(req.rawBody || "{}");
     const eventId = String(event.id || "");
-    if (eventId) {
-      const seen = await mongoose.connection.db.collection("stripe_events").findOne({ eventId });
-      if (seen) return res.json({ received: true, duplicate: true });
-    }
     const session = event.data?.object;
     const group = stripeGroupFromSession(session);
     const paidTypes = new Set(["checkout.session.completed", "checkout.session.async_payment_succeeded"]);
     const failedTypes = new Set(["checkout.session.async_payment_failed"]);
 
+    if (eventId) {
+      const events = mongoose.connection.db.collection("stripe_events");
+      if (!stripeEventsIndexPromise) {
+        stripeEventsIndexPromise = events.createIndex({ eventId: 1 }, { unique: true }).catch((err) => {
+          stripeEventsIndexPromise = null;
+          throw err;
+        });
+      }
+      await stripeEventsIndexPromise;
+      const claim = await events.updateOne(
+        { eventId },
+        { $setOnInsert: { eventId, type: event.type, group, createdAt: new Date() } },
+        { upsert: true }
+      );
+      if (!claim.upsertedCount) return res.json({ received: true, duplicate: true });
+    }
+
     if (group && (paidTypes.has(event.type) || failedTypes.has(event.type))) {
       if (paidTypes.has(event.type)) await markStripePaid(group, `webhook:${event.type}`);
       else await markStripeFailed(group, `webhook:${event.type}`);
-      if (eventId) await mongoose.connection.db.collection("stripe_events").updateOne({ eventId }, { $setOnInsert: { eventId, type: event.type, group, createdAt: new Date() } }, { upsert: true });
     } else {
       console.warn("[Stripe webhook] unmatched event", { type: event.type, hasGroup: Boolean(group), eventId: eventId || undefined });
     }
@@ -218,14 +252,15 @@ async function syncStripeSession({ group, sessionId, user, source }) {
     resolvedGroup = stripeGroupFromSession(session) || resolvedGroup;
     if (group && resolvedGroup && group !== resolvedGroup) return { status: 400, body: { error: "Stripe session does not match this payment group." } };
     paid = session.payment_status === "paid";
-    if (paid && resolvedGroup) await markStripePaid(resolvedGroup, source);
   }
   if (!resolvedGroup) return { status: 404, body: { error: "Payment group could not be resolved." } };
-  const orders = await Order.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
-  if (!orders.length) return { status: 404, body: { error: "We couldn't find that payment session." } };
-  if (orders[0].userId !== user.id && user.role !== "admin") {
+  const existing = await Order.findOne({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
+  if (!existing) return { status: 404, body: { error: "We couldn't find that payment session." } };
+  if (existing.userId !== user.id && user.role !== "admin") {
     return { status: 403, body: { error: "You do not have permission to verify this payment." } };
   }
+  if (paid) await markStripePaid(resolvedGroup, source);
+  const orders = await Order.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
   const tx = await Transaction.find({ paymentGroup: resolvedGroup }, { _id: 0 }).lean();
   return { status: 200, body: { verified: paid || orders[0].paymentStatus === "Paid", orders, transactions: tx, total: orders.reduce((a, o) => a + o.total, 0) } };
 }
@@ -291,7 +326,12 @@ router.post("/", paymentLimiter, async (req, res, next) => {
         );
       }
       o.status = "Cancelled";
+      if (o.paymentStatus !== "Paid") o.paymentStatus = "Cancelled";
       await o.save();
+      await Transaction.updateMany(
+        { orderId: o.id, status: { $ne: "Paid" } },
+        { $set: { status: "Cancelled" } }
+      );
       return res.json({ ok: true });
     }
 
@@ -303,7 +343,7 @@ router.post("/", paymentLimiter, async (req, res, next) => {
           error: "Managers can only update orders from their own store.",
         });
       }
-      const nextStatus = String(b.status || "").trim();
+      const nextStatus = normalizeStatus(b.status);
       if (!STRIPE_STATUSES.has(nextStatus)) {
         return res.status(400).json({ error: "Invalid order status." });
       }
@@ -533,7 +573,7 @@ router.get("/", requireAuth, async (req, res, next) => {
     const filter =
       req.user.role === "admin"
         ? {}
-        : req.user.role === "manager"
+        : req.user.role === "manager" || req.user.role === "store_manager"
         ? { storeId: req.user.storeId }
         : { userId: req.user.id };
     const orders = await Order.find(filter, { _id: 0 }).sort({ createdAt: -1 }).lean();

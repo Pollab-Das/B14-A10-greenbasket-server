@@ -19,7 +19,7 @@ Developer **Pollab Das** � **B14-A10** � Express 5 � MongoDB � Node � 
 
 </div>
 
-> Payment status: **Stripe is active (webhook-verified). SSLCommerz is under construction/integration pending** (routes remain for sandbox flow). Forgot-password email reset delivery is not configured yet; the API returns a non-enumerating response. For delayed Stripe webhooks, authenticated clients can call `GET /api/orders/stripe-status?group=...&session_id=...` to verify paid session status with Stripe and finalize idempotently.
+> Payment status: **Stripe is active (webhook-verified). SSLCommerz is under construction/integration pending** (routes remain for sandbox flow). Forgot-password email reset delivery is not configured yet; the API returns a non-enumerating response. For delayed Stripe webhooks, authenticated clients can call `GET /api/orders/stripe-status?group=...&session_id=...` or `POST /api/orders/reconcile-stripe` to verify paid session status with Stripe and finalize idempotently.
 
 ---
 
@@ -236,6 +236,8 @@ Cart rows are joined to live product and store data through an aggregation. Quan
 | `GET` · `POST` | `/api/orders/success` | Bearer | SSLCommerz success callback (`group`, `val_id`) |
 | `GET` · `POST` | `/api/orders/fail` | Bearer | Failed-payment callback |
 | `GET` · `POST` | `/api/orders/cancel` | Bearer | Cancelled-payment callback |
+| `GET` | `/api/orders/stripe-status` | Bearer | Verify a paid Stripe session by `group`/`session_id` and finalize idempotently |
+| `POST` | `/api/orders/reconcile-stripe` | Bearer | Same Stripe session reconciliation via JSON body |
 | `POST` | `/api/orders/webhook/stripe` | signed | Raw-body HMAC verification; no Bearer required |
 
 Checkout body: `{ name, phone, address, slot?, method?, coupon? }` where `method` is `Cash on Delivery`, `SSLCommerz`, or `Stripe`. Response: `{ orders, group, total, gatewayUrl? | sandbox? }`.
@@ -416,7 +418,9 @@ Seed volume: **4 stores · 10 users · 32 products · 3 coupons · 18 orders · 
 
 | Control | Policy |
 | :-- | :-- |
-| Auth routes | 30 requests / 15 min / IP |
+| Auth read (`GET /api/auth`) | 120 requests / 1 min / IP |
+| Auth login / register / forgot | 10 requests / 15 min / IP |
+| Other auth POST | 30 requests / 15 min / IP |
 | Payment callbacks & checkout | 20 requests / 1 min / IP |
 | AI assistant | 15 requests / 1 min / IP |
 | Upload proxy | 10 requests / 1 min / IP |

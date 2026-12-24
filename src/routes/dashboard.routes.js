@@ -12,6 +12,7 @@ import { requireAuth, requireRole } from "../middleware/auth.middleware.js";
 import { listProductsWithMeta } from "../services/catalog.service.js";
 
 const router = Router();
+const isManagerRole = (role) => role === "manager" || role === "store_manager";
 
 /**
  * MongoDB Aggregation Pipelines for role-scoped dashboard analytics.
@@ -23,11 +24,11 @@ router.get("/", requireAuth, async (req, res, next) => {
     const orderMatch =
       user.role === "admin"
         ? {}
-        : user.role === "manager"
+        : isManagerRole(user.role)
         ? { storeId: user.storeId }
         : { userId: user.id };
     const productMatch =
-      user.role === "manager" ? { storeId: user.storeId } : {};
+      isManagerRole(user.role) ? { storeId: user.storeId } : {};
 
     const [
       customers,
@@ -41,7 +42,7 @@ router.get("/", requireAuth, async (req, res, next) => {
       orderRows,
     ] = await Promise.all([
       User.countDocuments({ role: "customer" }),
-      User.countDocuments({ role: "manager" }),
+      User.countDocuments({ role: { $in: ["manager", "store_manager"] } }),
       Store.countDocuments(),
       Product.aggregate([
         { $match: productMatch },
@@ -235,7 +236,7 @@ router.get("/", requireAuth, async (req, res, next) => {
       const txMatch = txStatus && txStatus !== "All" ? { status: txStatus } : {};
       const [mgrRows, txRows, custRows, couponRows, storeRows] = await Promise.all([
         User.aggregate([
-          { $match: { role: "manager" } },
+          { $match: { role: { $in: ["manager", "store_manager"] } } },
           { $sort: { id: 1 } },
           {
             $lookup: {
@@ -436,7 +437,7 @@ router.get("/", requireAuth, async (req, res, next) => {
       out.stores = storeRows;
     }
 
-    if (user.role === "manager") {
+    if (isManagerRole(user.role)) {
       out.myProducts = await listProductsWithMeta({ storeId: user.storeId });
       out.store = await Store.findOne({ id: user.storeId }, { _id: 0 }).lean();
     }
@@ -454,7 +455,7 @@ router.post("/", requireAuth, async (req, res, next) => {
 
     // Manager-only: manage own assigned store
     if (b.action === "save-store") {
-      if (user.role !== "manager" || !user.storeId) return res.status(403).json({ error: "Only an assigned store manager can update store details." });
+      if (!isManagerRole(user.role) || !user.storeId) return res.status(403).json({ error: "Only an assigned store manager can update store details." });
       const store = await Store.findOne({ id: Number(user.storeId) });
       if (!store) return res.status(404).json({ error: "Store not found." });
       const name = String(b.name ?? store.name).trim();
@@ -469,7 +470,7 @@ router.post("/", requireAuth, async (req, res, next) => {
       return res.json({ ok: true, store: store.toJSON() });
     }
     if (b.action === "delete-store") {
-      if (user.role !== "manager" || !user.storeId) return res.status(403).json({ error: "Only an assigned store manager can delete their store." });
+      if (!isManagerRole(user.role) || !user.storeId) return res.status(403).json({ error: "Only an assigned store manager can delete their store." });
       const store = await Store.findOne({ id: Number(user.storeId) }).lean();
       if (!store) return res.status(404).json({ error: "Store not found." });
       // Safe cleanup: remove store catalog; keep historical orders/transactions.
@@ -486,7 +487,7 @@ router.post("/", requireAuth, async (req, res, next) => {
     if (user.role !== "admin") return res.status(403).json({ error: "Admin access required." });
 
     if (b.action === "toggle-manager" || b.action === "approve-manager" || b.action === "deny-manager") {
-      const u = await User.findOne({ id: Number(b.id), role: "manager" });
+      const u = await User.findOne({ id: Number(b.id), role: { $in: ["manager", "store_manager"] } });
       if (!u) return res.status(404).json({ error: "Manager not found." });
       u.active = b.action === "approve-manager" ? true : b.action === "deny-manager" ? false : !u.active;
       await u.save();

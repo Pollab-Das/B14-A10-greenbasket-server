@@ -217,10 +217,10 @@ router.post("/", (req, res, next) => {
 });
 
 // RESTful aliases (explicit limits for direct endpoints)
-router.post("/register", authSensitiveLimiter, (req, res, next) => handleRegister(req, res).catch(next));
-router.post("/login", authSensitiveLimiter, (req, res, next) => handleLogin(req, res).catch(next));
-router.post("/google/exchange", authSensitiveLimiter, (req, res, next) => handleGoogleExchange(req, res).catch(next));
-router.post("/forgot", authSensitiveLimiter, (req, res, next) => handleForgot(req, res).catch(next));
+router.post("/register", (req, res, next) => handleRegister(req, res).catch(next));
+router.post("/login", (req, res, next) => handleLogin(req, res).catch(next));
+router.post("/google/exchange", (req, res, next) => handleGoogleExchange(req, res).catch(next));
+router.post("/forgot", (req, res, next) => handleForgot(req, res).catch(next));
 router.patch("/profile", requireAuth, (req, res, next) =>
   handleProfile(req, res).catch(next)
 );

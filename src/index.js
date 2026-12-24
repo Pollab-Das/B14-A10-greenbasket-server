@@ -27,7 +27,7 @@ app.use(
   express.json({
     limit: "5mb",
     verify: (req, _res, buf) => {
-      if (req.originalUrl === "/api/orders/webhook/stripe") {
+      if (req.path === "/api/orders/webhook/stripe") {
         req.rawBody = buf.toString("utf8");
       }
     },

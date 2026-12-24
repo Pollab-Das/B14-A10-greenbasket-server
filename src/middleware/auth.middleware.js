@@ -62,5 +62,8 @@ export function requireRole(...roles) {
 export function canAccessStore(user, storeId) {
   if (!user) return false;
   if (user.role === "admin") return true;
-  return user.role === "manager" && Number(user.storeId) === Number(storeId);
+  return (
+    (user.role === "manager" || user.role === "store_manager") &&
+    Number(user.storeId) === Number(storeId)
+  );
 }

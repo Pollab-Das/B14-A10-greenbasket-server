@@ -6,6 +6,7 @@ import { Product, Store, Review } from "../models/index.js";
 export async function listProductsWithMeta(match = {}) {
   return Product.aggregate([
     { $match: match },
+    { $sort: { createdAt: -1, _id: -1 } },
     {
       $addFields: {
         storeId: { $ifNull: ["$storeId", "$store_id"] },
@@ -59,6 +60,5 @@ export async function listProductsWithMeta(match = {}) {
         reviewCount: { $size: "$revs" },
       },
     },
-    { $sort: { createdAt: -1, _id: -1 } },
   ]);
 }
